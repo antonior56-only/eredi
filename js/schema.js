@@ -58,6 +58,7 @@ export function createDefaultVault(fullName = '') {
       enableBusiness: false,
       autoLockMinutes: 15
     },
+    assetCategories: [...ASSET_CATEGORIES],
     assets: [],
     digital: [],
     contacts: [],

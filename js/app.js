@@ -1160,7 +1160,18 @@ function openContactModal(existing = null) {
 }
 
 // --- 3. Patrimonio & Documenti ---
+function getAssetCategories() {
+  if (!Array.isArray(state.vault.assetCategories) || state.vault.assetCategories.length === 0) {
+    state.vault.assetCategories = [...ASSET_CATEGORIES];
+  }
+  return state.vault.assetCategories;
+}
+
 function renderAssets(el) {
+  const categories = getAssetCategories();
+  if (state.categoryFilter !== 'all' && !categories.includes(state.categoryFilter)) {
+    state.categoryFilter = 'all';
+  }
   const q = state.searchQuery.toLowerCase();
   const cat = state.categoryFilter;
   const filtered = (state.vault.assets || []).filter((a) => {
@@ -1175,14 +1186,19 @@ function renderAssets(el) {
         <h1>Patrimonio & Documenti</h1>
         <p class="section-desc">Conti, investimenti, immobili, polizze, veicoli e documenti importanti — indicando sempre <strong>dove si trova l'originale</strong>.</p>
       </div>
-      ${!state.heirMode ? `<button type="button" class="btn btn-primary" id="btn-add-asset">+ Aggiungi elemento</button>` : ''}
+      ${!state.heirMode ? `
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button type="button" class="btn" id="btn-manage-asset-cats">Gestisci categorie</button>
+          <button type="button" class="btn btn-primary" id="btn-add-asset">+ Aggiungi elemento</button>
+        </div>
+      ` : ''}
     </div>
 
     <div class="toolbar">
       <input type="search" id="search-input" placeholder="Cerca banca, polizza, immobile, luogo…" value="${escapeHtml(state.searchQuery)}" />
       <select id="cat-filter">
         <option value="all">Tutte le categorie</option>
-        ${ASSET_CATEGORIES.map((c) => `<option value="${escapeHtml(c)}" ${cat === c ? 'selected' : ''}>${escapeHtml(c)}</option>`).join('')}
+        ${categories.map((c) => `<option value="${escapeHtml(c)}" ${cat === c ? 'selected' : ''}>${escapeHtml(c)}</option>`).join('')}
       </select>
     </div>
 
@@ -1220,6 +1236,7 @@ function renderAssets(el) {
     `}
   `;
 
+  document.getElementById('btn-manage-asset-cats')?.addEventListener('click', () => openManageAssetCategoriesModal());
   document.getElementById('btn-add-asset')?.addEventListener('click', () => openAssetModal());
   document.getElementById('btn-empty-asset')?.addEventListener('click', () => openAssetModal());
   document.getElementById('search-input').addEventListener('input', (e) => {
@@ -1251,7 +1268,116 @@ function renderAssets(el) {
   });
 }
 
+function openManageAssetCategoriesModal() {
+  const categories = getAssetCategories();
+  const assets = state.vault.assets || [];
+
+  const rowsHtml = categories.map((cat, idx) => {
+    const count = assets.filter((a) => a.category === cat).length;
+    return `
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 0;border-bottom:1px solid var(--border);">
+        <div style="min-width:0;flex:1;">
+          <strong style="word-break:break-word;">${escapeHtml(cat)}</strong>
+          <div style="font-size:12px;color:var(--ink-muted);">${count} element${count === 1 ? 'o' : 'i'}</div>
+        </div>
+        <div style="display:flex;gap:6px;flex-shrink:0;">
+          <button type="button" class="btn btn-sm" data-rename-cat="${idx}">Rinomina</button>
+          <button type="button" class="btn btn-sm btn-danger" data-delete-cat="${idx}" ${categories.length <= 1 ? 'disabled title="Deve restare almeno una categoria"' : ''}>Elimina</button>
+        </div>
+      </div>
+    `;
+  }).join('');
+
+  openModal(`
+    <div class="modal-header">
+      <h2>Categorie Patrimonio & Documenti</h2>
+      <button type="button" class="btn btn-ghost btn-sm" data-close-modal>✕</button>
+    </div>
+    <p style="font-size:13.5px;color:var(--ink-muted);">
+      Aggiungi nuove categorie, rinomina quelle esistenti (gli elementi già inseriti si aggiornano in automatico) oppure elimina quelle che non ti servono.
+    </p>
+    <form id="add-cat-form" style="display:flex;gap:8px;margin-bottom:14px;">
+      <input id="new-cat-name" type="text" required placeholder="Es. Oggetti di valore / Titoli / Pensione integrativa" style="flex:1;" />
+      <button type="submit" class="btn btn-primary btn-sm">+ Aggiungi</button>
+    </form>
+    <div style="max-height:46vh;overflow-y:auto;">${rowsHtml}</div>
+    <div class="modal-footer">
+      <button type="button" class="btn btn-primary" data-close-modal>Chiudi</button>
+    </div>
+  `, (root) => {
+    root.querySelector('#add-cat-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const input = root.querySelector('#new-cat-name');
+      const name = input.value.trim();
+      if (!name) return;
+      const cats = getAssetCategories();
+      if (cats.some((c) => c.toLowerCase() === name.toLowerCase())) {
+        showToast('Esiste già una categoria con questo nome.', 'error');
+        return;
+      }
+      cats.push(name);
+      await persistVault();
+      render();
+      openManageAssetCategoriesModal();
+      showToast(`Categoria "${name}" aggiunta.`, 'success');
+    });
+
+    root.querySelectorAll('[data-rename-cat]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const idx = Number(btn.dataset.renameCat);
+        const cats = getAssetCategories();
+        const oldName = cats[idx];
+        const next = prompt('Nuovo nome per la categoria:', oldName);
+        if (next === null) return;
+        const newName = next.trim();
+        if (!newName || newName === oldName) return;
+        if (cats.some((c, i) => i !== idx && c.toLowerCase() === newName.toLowerCase())) {
+          showToast('Esiste già una categoria con questo nome.', 'error');
+          return;
+        }
+        cats[idx] = newName;
+        for (const a of state.vault.assets || []) {
+          if (a.category === oldName) a.category = newName;
+        }
+        if (state.categoryFilter === oldName) state.categoryFilter = newName;
+        await persistVault();
+        render();
+        openManageAssetCategoriesModal();
+        showToast(`Categoria rinominata in "${newName}".`, 'success');
+      });
+    });
+
+    root.querySelectorAll('[data-delete-cat]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const idx = Number(btn.dataset.deleteCat);
+        const cats = getAssetCategories();
+        if (cats.length <= 1) return;
+        const target = cats[idx];
+        const fallback = cats.find((_, i) => i !== idx);
+        const usedCount = (state.vault.assets || []).filter((a) => a.category === target).length;
+        const msg = usedCount > 0
+          ? `Eliminare la categoria "${target}"? I ${usedCount} element${usedCount === 1 ? 'o' : 'i'} associati verranno spostati in "${fallback}".`
+          : `Eliminare la categoria "${target}"?`;
+        if (!confirm(msg)) return;
+        cats.splice(idx, 1);
+        for (const a of state.vault.assets || []) {
+          if (a.category === target) a.category = fallback;
+        }
+        if (state.categoryFilter === target) state.categoryFilter = 'all';
+        await persistVault();
+        render();
+        openManageAssetCategoriesModal();
+        showToast(`Categoria "${target}" eliminata.`);
+      });
+    });
+  });
+}
+
 function openAssetModal(existing = null) {
+  const categories = [...getAssetCategories()];
+  if (existing?.category && !categories.includes(existing.category)) {
+    categories.push(existing.category);
+  }
   openModal(`
     <div class="modal-header">
       <h2>${existing ? 'Modifica bene / documento' : 'Nuovo bene o documento'}</h2>
@@ -1261,7 +1387,7 @@ function openAssetModal(existing = null) {
       <div class="field">
         <label for="f-cat">Categoria</label>
         <select id="f-cat">
-          ${ASSET_CATEGORIES.map((c) => `<option value="${escapeHtml(c)}" ${existing?.category === c ? 'selected' : ''}>${escapeHtml(c)}</option>`).join('')}
+          ${categories.map((c) => `<option value="${escapeHtml(c)}" ${existing?.category === c ? 'selected' : ''}>${escapeHtml(c)}</option>`).join('')}
         </select>
       </div>
       <div class="field">
