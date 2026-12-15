@@ -32,6 +32,13 @@ import {
   buildDossierHtml,
   buildRecoverySheetHtml
 } from './print.js';
+import {
+  loadGitHubConfig,
+  saveGitHubConfig,
+  clearGitHubToken,
+  fetchRemoteEnvelope,
+  publishEnvelopeToGitHub
+} from './github.js';
 
 const appEl = document.getElementById('app');
 const modalRoot = document.getElementById('modal-root');
@@ -44,10 +51,14 @@ const state = {
   dek: null,
   vault: null,
   pendingRecoveryKey: null,
-  unlockMode: 'password', // 'password' | 'recovery'
+  unlockMode: 'password', // 'password' | 'heir' | 'recovery'
   unlockedViaRecovery: false,
   activeSection: 'dashboard',
   heirMode: false,
+  heirLocked: false,
+  remoteSynced: false,
+  hasUnpublishedChanges: false,
+  publishing: false,
   searchQuery: '',
   categoryFilter: 'all',
   primi7Tab: 'checklist', // 'checklist' | 'contacts'
@@ -95,6 +106,7 @@ function lockVault(reason = 'Archivio bloccato.') {
   state.dek = null;
   state.vault = null;
   state.heirMode = false;
+  state.heirLocked = false;
   state.revealedDigitalIds.clear();
   state.unlockedViaRecovery = false;
   state.unlockMode = 'password';
@@ -106,7 +118,7 @@ function lockVault(reason = 'Archivio bloccato.') {
 
 // --- Persistenza cifrata ---
 async function persistVault() {
-  if (!state.dek || !state.vault || !state.envelope) return;
+  if (!state.dek || !state.vault || !state.envelope || state.heirLocked) return;
   state.saving = true;
   state.vault.updatedAt = new Date().toISOString();
   const vaultPayload = await encryptVault(state.vault, state.dek);
@@ -118,13 +130,37 @@ async function persistVault() {
   await saveEnvelope(state.envelope);
   state.saving = false;
   state.lastSavedAt = state.vault.updatedAt;
+  state.hasUnpublishedChanges = true;
   updateSaveIndicator();
 }
 
 function updateSaveIndicator() {
   const el = document.getElementById('save-indicator');
   if (!el) return;
-  el.textContent = state.saving ? 'Cifratura in corso…' : 'Salvato cifrato in locale';
+  if (state.saving) {
+    el.textContent = 'Cifratura in corso…';
+  } else if (state.heirLocked) {
+    el.textContent = 'Accesso Eredi · Sola lettura';
+  } else {
+    el.textContent = 'Salvato cifrato in locale';
+  }
+}
+
+async function handlePublishToGitHub(configOverride = null) {
+  if (!state.envelope || state.heirLocked || state.publishing) return;
+  state.publishing = true;
+  render();
+  try {
+    await publishEnvelopeToGitHub(state.envelope, configOverride);
+    state.hasUnpublishedChanges = false;
+    state.remoteSynced = true;
+    showToast('Archivio cifrato pubblicato su GitHub! Aggiornamento visibile online entro ~30 secondi.', 'success');
+  } catch (err) {
+    showToast(err?.message || 'Errore durante la pubblicazione su GitHub.', 'error');
+  } finally {
+    state.publishing = false;
+    render();
+  }
 }
 
 // --- Modal helpers ---
@@ -149,6 +185,22 @@ window.addEventListener('keydown', (e) => {
 });
 
 // --- Boot ---
+async function syncRemoteIfNewer(localEnv) {
+  const remoteEnv = await fetchRemoteEnvelope();
+  if (!remoteEnv || !validateEnvelope(remoteEnv)) {
+    return { envelope: localEnv, syncedFromRemote: false };
+  }
+  const localValid = Boolean(localEnv && validateEnvelope(localEnv));
+  const remoteTs = new Date(remoteEnv.updatedAt || 0).getTime();
+  const localTs = localValid ? new Date(localEnv.updatedAt || 0).getTime() : 0;
+
+  if (!localValid || remoteTs > localTs) {
+    await saveEnvelope(remoteEnv);
+    return { envelope: remoteEnv, syncedFromRemote: true };
+  }
+  return { envelope: localEnv, syncedFromRemote: false };
+}
+
 async function init() {
   if (!isCryptoAvailable()) {
     state.screen = 'insecure';
@@ -156,9 +208,11 @@ async function init() {
     return;
   }
   try {
-    const env = await loadEnvelope();
-    if (env && validateEnvelope(env)) {
-      state.envelope = env;
+    const localEnv = await loadEnvelope();
+    const { envelope, syncedFromRemote } = await syncRemoteIfNewer(localEnv);
+    if (envelope && validateEnvelope(envelope)) {
+      state.envelope = envelope;
+      state.remoteSynced = syncedFromRemote;
       state.screen = 'lock';
     } else {
       state.screen = 'setup';
@@ -375,7 +429,13 @@ function renderSetupRecovery() {
 
 // --- Schermata Sblocco ---
 function renderLock() {
+  const hasHeirPw = Boolean(state.envelope?.wrappedByHeirPassword);
+  if (state.unlockMode === 'heir' && !hasHeirPw) {
+    state.unlockMode = 'password';
+  }
   const isRecovery = state.unlockMode === 'recovery';
+  const isHeir = state.unlockMode === 'heir';
+
   appEl.innerHTML = `
     <div class="auth-screen">
       <div class="auth-card">
@@ -383,13 +443,16 @@ function renderLock() {
           <div class="brand-mark">E</div>
           <div>
             <h1 style="margin:0;font-size:22px;">Eredi</h1>
-            <div style="font-size:13px;color:var(--ink-muted);">Archivio locale protetto</div>
+            <div style="font-size:13px;color:var(--ink-muted);">Archivio familiare cifrato</div>
           </div>
         </div>
 
+        ${state.remoteSynced ? `<div style="margin-bottom:14px;"><span class="pill-badge success">Sincronizzato con GitHub</span></div>` : ''}
+
         <div class="tabs" style="width:100%;">
-          <button type="button" class="tab-btn ${!isRecovery ? 'active' : ''}" id="tab-pw" style="flex:1;">Master Password</button>
-          <button type="button" class="tab-btn ${isRecovery ? 'active' : ''}" id="tab-rec" style="flex:1;">Chiave di Recupero</button>
+          <button type="button" class="tab-btn ${!isRecovery && !isHeir ? 'active' : ''}" id="tab-pw" style="flex:1;">Titolare</button>
+          ${hasHeirPw ? `<button type="button" class="tab-btn ${isHeir ? 'active' : ''}" id="tab-heir" style="flex:1;">Accesso Eredi</button>` : ''}
+          <button type="button" class="tab-btn ${isRecovery ? 'active' : ''}" id="tab-rec" style="flex:1;">Recupero</button>
         </div>
 
         <form id="unlock-form">
@@ -397,21 +460,32 @@ function renderLock() {
             <div class="field">
               <label for="unlock-secret">Chiave di Recupero</label>
               <input id="unlock-secret" type="text" required placeholder="EREDI-XXXX-XXXX-XXXX-XXXX-XXXX" autocomplete="off" style="font-family:var(--font-mono);" />
-              <div class="field-hint">Puoi inserirla con o senza trattini.</div>
+              <div class="field-hint">Puoi inserirla con o senza trattini. Apre l'archivio in Vista Erede.</div>
+            </div>
+          ` : isHeir ? `
+            <div class="field">
+              <label for="unlock-secret">Password Eredi (Sola lettura)</label>
+              <input id="unlock-secret" type="password" required placeholder="Inserisci la password di sola lettura" autocomplete="current-password" />
+              <div class="field-hint">Consente di leggere tutte le informazioni e stampare il Fascicolo PDF senza poter modificare nulla.</div>
             </div>
           ` : `
             <div class="field">
-              <label for="unlock-secret">Master Password</label>
-              <input id="unlock-secret" type="password" required placeholder="Inserisci la tua password" autocomplete="current-password" />
+              <label for="unlock-secret">Master Password (Titolare)</label>
+              <input id="unlock-secret" type="password" required placeholder="Inserisci la tua Master Password" autocomplete="current-password" />
             </div>
           `}
           <div id="unlock-error" class="callout error" style="display:none;"></div>
-          <button type="submit" class="btn btn-primary btn-full" id="unlock-submit">Sblocca Archivio</button>
+          <button type="submit" class="btn btn-primary btn-full" id="unlock-submit">
+            ${isHeir ? 'Apri in Sola Lettura' : 'Sblocca Archivio'}
+          </button>
         </form>
 
         <div style="margin-top:18px;padding-top:16px;border-top:1px solid var(--border);display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
-          <button type="button" class="btn btn-ghost btn-sm" id="btn-import-lock">Ripristina backup .eredi.json</button>
-          <input type="file" id="import-file-lock" accept=".json,.eredi.json" style="display:none;" />
+          <div style="display:flex;gap:4px;flex-wrap:wrap;">
+            <button type="button" class="btn btn-ghost btn-sm" id="btn-sync-lock">Aggiorna online</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="btn-import-lock">Importa file</button>
+            <input type="file" id="import-file-lock" accept=".json,.eredi.json" style="display:none;" />
+          </div>
           <span style="font-size:12px;color:var(--ink-muted);">Aggiornato: ${escapeHtml(formatDateIT(state.envelope?.updatedAt))}</span>
         </div>
       </div>
@@ -422,9 +496,36 @@ function renderLock() {
     state.unlockMode = 'password';
     render();
   });
+  document.getElementById('tab-heir')?.addEventListener('click', () => {
+    state.unlockMode = 'heir';
+    render();
+  });
   document.getElementById('tab-rec').addEventListener('click', () => {
     state.unlockMode = 'recovery';
     render();
+  });
+
+  document.getElementById('btn-sync-lock').addEventListener('click', async () => {
+    const btn = document.getElementById('btn-sync-lock');
+    btn.disabled = true;
+    btn.textContent = 'Verifica…';
+    try {
+      const { envelope, syncedFromRemote } = await syncRemoteIfNewer(state.envelope);
+      if (syncedFromRemote && envelope) {
+        state.envelope = envelope;
+        state.remoteSynced = true;
+        render();
+        showToast('Archivio aggiornato dalla versione online.', 'success');
+      } else {
+        showToast('Hai già l\'ultima versione disponibile.');
+        btn.disabled = false;
+        btn.textContent = 'Aggiorna online';
+      }
+    } catch {
+      showToast('Impossibile contattare il server online.', 'error');
+      btn.disabled = false;
+      btn.textContent = 'Aggiorna online';
+    }
   });
 
   const input = document.getElementById('unlock-secret');
@@ -440,28 +541,38 @@ function renderLock() {
 
     try {
       const secret = isRecovery ? normalizeRecoveryKey(input.value) : input.value;
-      const wrapped = isRecovery ? state.envelope.wrappedByRecovery : state.envelope.wrappedByPassword;
+      const wrapped = isRecovery
+        ? state.envelope.wrappedByRecovery
+        : isHeir
+          ? state.envelope.wrappedByHeirPassword
+          : state.envelope.wrappedByPassword;
       const dek = await unwrapDEK(wrapped, secret);
       const vault = await decryptVault(state.envelope.vaultPayload, dek);
 
       state.dek = dek;
       state.vault = vault;
       state.unlockedViaRecovery = isRecovery;
+      state.heirLocked = isHeir;
+      state.heirMode = isHeir || isRecovery;
       state.lastSavedAt = state.envelope.updatedAt;
       state.screen = 'main';
       state.activeSection = 'dashboard';
       resetAutoLock();
       render();
-      if (isRecovery) {
-        showToast('Archivio aperto con Chiave di Recupero.', 'success');
+      if (isHeir) {
+        showToast('Benvenuto nella Vista Erede (sola lettura).', 'success');
+      } else if (isRecovery) {
+        showToast('Archivio aperto con Chiave di Recupero in Vista Erede.', 'success');
       }
     } catch {
       errEl.textContent = isRecovery
         ? 'Chiave di Recupero non valida. Controlla i caratteri inseriti.'
-        : 'Master Password errata.';
+        : isHeir
+          ? 'Password Eredi non valida.'
+          : 'Master Password errata.';
       errEl.style.display = 'block';
       submitBtn.disabled = false;
-      submitBtn.textContent = 'Sblocca Archivio';
+      submitBtn.textContent = isHeir ? 'Apri in Sola Lettura' : 'Sblocca Archivio';
     }
   });
 
@@ -525,6 +636,8 @@ function renderMain() {
   }
 
   const ownerName = state.vault.profile?.fullName || 'Archivio personale';
+  const ghCfg = loadGitHubConfig();
+  const ghReady = Boolean(!state.heirLocked && ghCfg.repo && ghCfg.token);
 
   const navHtml = navItems.map((item) => `
     <button type="button" class="nav-item ${state.activeSection === item.id ? 'active' : ''}" data-nav="${item.id}">
@@ -548,20 +661,34 @@ function renderMain() {
         </div>
         <nav class="nav-list">${navHtml}</nav>
         <div class="sidebar-footer">
+          ${ghReady ? `
+            <button type="button" class="btn ${state.hasUnpublishedChanges ? 'btn-accent' : 'btn-primary'} btn-sm btn-full" id="btn-publish-side" ${state.publishing ? 'disabled' : ''}>
+              ${state.publishing ? 'Salvataggio su GitHub…' : (state.hasUnpublishedChanges ? '● Salva su GitHub' : 'Salva su GitHub')}
+            </button>
+          ` : ''}
           <button type="button" class="btn btn-primary btn-sm btn-full" id="btn-print-side">Stampa Fascicolo PDF</button>
-          <button type="button" class="btn btn-sm btn-full" id="btn-backup-side">Scarica Backup Cifrato</button>
+          ${!state.heirLocked ? `<button type="button" class="btn btn-sm btn-full" id="btn-backup-side">Scarica Backup Cifrato</button>` : ''}
         </div>
       </aside>
 
       <div class="main-col">
         <header class="topbar">
           <div class="topbar-left">
-            <span class="pill-badge success" id="save-indicator">Salvato cifrato in locale</span>
+            <span class="pill-badge ${state.heirLocked ? 'amber' : 'success'}" id="save-indicator">
+              ${state.heirLocked ? 'Accesso Eredi · Sola lettura' : 'Salvato cifrato in locale'}
+            </span>
           </div>
           <div class="topbar-actions">
-            <button type="button" class="btn btn-sm ${state.heirMode ? 'btn-accent' : ''}" id="btn-heir-mode">
-              ${state.heirMode ? 'Esci da Vista Erede' : 'Vista Erede (Sola lettura)'}
-            </button>
+            ${ghReady ? `
+              <button type="button" class="btn btn-sm ${state.hasUnpublishedChanges ? 'btn-accent' : 'btn-primary'}" id="btn-publish-top" ${state.publishing ? 'disabled' : ''}>
+                ${state.publishing ? 'Salvataggio…' : (state.hasUnpublishedChanges ? '● Salva su GitHub' : 'Salva su GitHub')}
+              </button>
+            ` : ''}
+            ${!state.heirLocked ? `
+              <button type="button" class="btn btn-sm ${state.heirMode ? 'btn-accent' : ''}" id="btn-heir-mode">
+                ${state.heirMode ? 'Esci da Vista Erede' : 'Vista Erede (Sola lettura)'}
+              </button>
+            ` : ''}
             <button type="button" class="btn btn-sm" id="btn-print-top">Fascicolo PDF</button>
             <button type="button" class="btn btn-sm btn-danger" id="btn-lock">Blocca</button>
           </div>
@@ -571,12 +698,16 @@ function renderMain() {
 
         ${state.heirMode ? `
           <div class="heir-banner">
-            <div><strong>Modalità Vista Erede (Sola Lettura):</strong> tutte le modifiche sono disabilitate per consultare il fascicolo con calma e sicurezza.</div>
-            <button type="button" class="btn btn-sm" id="btn-exit-heir">Torna alla modifica</button>
+            <div>
+              ${state.heirLocked
+                ? '<strong>Accesso Eredi (Sola Lettura):</strong> stai consultando l\'archivio familiare in modalità protetta. Puoi leggere tutte le sezioni e stampare il Fascicolo PDF.'
+                : '<strong>Modalità Vista Erede (Sola Lettura):</strong> tutte le modifiche sono disabilitate per consultare il fascicolo con calma e sicurezza.'}
+            </div>
+            ${!state.heirLocked ? `<button type="button" class="btn btn-sm" id="btn-exit-heir">Torna alla modifica</button>` : ''}
           </div>
         ` : ''}
 
-        ${state.unlockedViaRecovery && !state.heirMode ? `
+        ${state.unlockedViaRecovery && !state.heirMode && !state.heirLocked ? `
           <div class="heir-banner" style="background:var(--primary-soft);border-color:#C7DCD7;color:#1A3E38;">
             <div>Hai aperto l'archivio con la <strong>Chiave di Recupero</strong>. Se hai dimenticato la Master Password, puoi impostarne una nuova in Impostazioni.</div>
             <button type="button" class="btn btn-sm btn-primary" id="btn-goto-settings">Imposta nuova password</button>
@@ -600,12 +731,14 @@ function renderMain() {
   document.getElementById('btn-lock').addEventListener('click', () => lockVault());
   document.getElementById('btn-print-top').addEventListener('click', openPrintModal);
   document.getElementById('btn-print-side').addEventListener('click', openPrintModal);
-  document.getElementById('btn-backup-side').addEventListener('click', () => {
+  document.getElementById('btn-publish-top')?.addEventListener('click', () => handlePublishToGitHub());
+  document.getElementById('btn-publish-side')?.addEventListener('click', () => handlePublishToGitHub());
+  document.getElementById('btn-backup-side')?.addEventListener('click', () => {
     downloadEncryptedBackup(state.envelope);
     showToast('Backup cifrato (.eredi.json) scaricato.', 'success');
   });
 
-  document.getElementById('btn-heir-mode').addEventListener('click', () => {
+  document.getElementById('btn-heir-mode')?.addEventListener('click', () => {
     state.heirMode = !state.heirMode;
     render();
   });
@@ -669,7 +802,7 @@ function renderDashboard(el) {
           </p>
           <div style="display:flex;gap:8px;flex-wrap:wrap;">
             <button type="button" class="btn btn-primary btn-sm" id="dash-print">Stampa / Salva Fascicolo PDF</button>
-            <button type="button" class="btn btn-sm" id="dash-backup">Esporta Backup Cifrato</button>
+            ${!state.heirLocked ? `<button type="button" class="btn btn-sm" id="dash-backup">Esporta Backup Cifrato</button>` : ''}
             ${!state.heirMode ? `<button type="button" class="btn btn-ghost btn-sm" id="dash-review">Conferma revisione oggi</button>` : ''}
           </div>
         </div>
@@ -1545,12 +1678,63 @@ function renderBusiness(el) {
 function renderSettings(el) {
   const p = state.vault.profile || {};
   const s = state.vault.settings || {};
+  const gh = loadGitHubConfig();
+  const hasHeirPw = Boolean(state.envelope?.wrappedByHeirPassword);
 
   el.innerHTML = `
     <div class="section-header">
       <div>
         <h1>Impostazioni & Sicurezza</h1>
-        <p class="section-desc">Gestisci il tuo profilo, le preferenze dell'archivio, i backup cifrati e le chiavi di accesso.</p>
+        <p class="section-desc">Gestisci il profilo, la password di sola lettura per gli eredi, la sincronizzazione su GitHub e i backup cifrati.</p>
+      </div>
+    </div>
+
+    <div class="grid-2">
+      <div class="card">
+        <div class="card-header">
+          <h3 style="margin:0;">Accesso Eredi (Sola Lettura)</h3>
+          <span class="pill-badge ${hasHeirPw ? 'success' : 'amber'}">${hasHeirPw ? 'Attiva' : 'Non configurata'}</span>
+        </div>
+        <p style="font-size:13.5px;color:var(--ink-muted);">
+          Crea una password dedicata per tua figlia o i tuoi familiari: aprendo il link GitHub e inserendo questa password potranno leggere tutto e stampare il Fascicolo PDF, <strong>senza poter modificare nulla</strong>.
+        </p>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px;">
+          <button type="button" class="btn btn-primary btn-sm" id="btn-set-heir-pw">${hasHeirPw ? 'Cambia Password Eredi' : 'Imposta Password Eredi'}</button>
+          ${hasHeirPw ? `<button type="button" class="btn btn-danger btn-sm" id="btn-del-heir-pw">Disattiva</button>` : ''}
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h3 style="margin:0;">Sincronizzazione GitHub</h3>
+          <span class="pill-badge ${gh.repo && gh.token ? 'success' : ''}">${gh.repo && gh.token ? 'Pronta' : 'Da configurare'}</span>
+        </div>
+        <p style="font-size:13px;color:var(--ink-muted);margin-bottom:10px;">
+          Salva il file cifrato <code>data/vault.eredi.json</code> sul tuo repository. Il token resta salvato <strong>solo su questo browser</strong>.
+        </p>
+        <form id="gh-form">
+          <div class="grid-2">
+            <div class="field" style="margin-bottom:10px;">
+              <label for="gh-repo">Repository (utente/repo)</label>
+              <input id="gh-repo" type="text" value="${escapeHtml(gh.repo)}" placeholder="es. antonior56-only/eredi" />
+            </div>
+            <div class="field" style="margin-bottom:10px;">
+              <label for="gh-branch">Branch</label>
+              <input id="gh-branch" type="text" value="${escapeHtml(gh.branch)}" placeholder="main" />
+            </div>
+          </div>
+          <div class="field" style="margin-bottom:12px;">
+            <label for="gh-token">Token GitHub (github_pat_...)</label>
+            <input id="gh-token" type="password" value="${escapeHtml(gh.token)}" placeholder="Incolla il tuo Fine-grained token" autocomplete="off" />
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button type="submit" class="btn btn-sm">Salva config</button>
+            <button type="button" class="btn btn-primary btn-sm" id="btn-gh-publish" ${state.publishing ? 'disabled' : ''}>
+              ${state.publishing ? 'Salvataggio…' : 'Pubblica ora su GitHub'}
+            </button>
+            ${gh.token ? `<button type="button" class="btn btn-ghost btn-sm" id="btn-gh-clear">Rimuovi token</button>` : ''}
+          </div>
+        </form>
       </div>
     </div>
 
@@ -1628,6 +1812,42 @@ function renderSettings(el) {
     </div>
   `;
 
+  document.getElementById('btn-set-heir-pw').addEventListener('click', openHeirPasswordModal);
+  document.getElementById('btn-del-heir-pw')?.addEventListener('click', async () => {
+    if (!confirm('Disattivare la Password Eredi? Gli eredi non potranno più entrare con quella password finché non ne imposti una nuova.')) return;
+    delete state.envelope.wrappedByHeirPassword;
+    state.envelope.updatedAt = new Date().toISOString();
+    await saveEnvelope(state.envelope);
+    state.hasUnpublishedChanges = true;
+    render();
+    showToast('Password Eredi disattivata. Ricorda di pubblicare su GitHub se usi la sincronizzazione.');
+  });
+
+  document.getElementById('gh-form').addEventListener('submit', (e) => {
+    e.preventDefault();
+    saveGitHubConfig({
+      repo: document.getElementById('gh-repo').value,
+      branch: document.getElementById('gh-branch').value,
+      token: document.getElementById('gh-token').value
+    });
+    render();
+    showToast('Configurazione GitHub salvata su questo browser.', 'success');
+  });
+
+  document.getElementById('btn-gh-publish').addEventListener('click', () => {
+    handlePublishToGitHub({
+      repo: document.getElementById('gh-repo').value,
+      branch: document.getElementById('gh-branch').value,
+      token: document.getElementById('gh-token').value
+    });
+  });
+
+  document.getElementById('btn-gh-clear')?.addEventListener('click', () => {
+    clearGitHubToken();
+    render();
+    showToast('Token GitHub rimosso da questo browser.');
+  });
+
   document.getElementById('profile-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     state.vault.profile = {
@@ -1671,6 +1891,57 @@ function renderSettings(el) {
   });
 }
 
+function openHeirPasswordModal() {
+  openModal(`
+    <div class="modal-header">
+      <h2>Password Accesso Eredi (Sola Lettura)</h2>
+      <button type="button" class="btn btn-ghost btn-sm" data-close-modal>✕</button>
+    </div>
+    <p style="font-size:13.5px;color:var(--ink-muted);">
+      Scegli una password dedicata (almeno 8 caratteri, consigliati 10+) da dare a tua figlia o ai familiari. Chi entra con questa password potrà <strong>solo leggere e stampare il PDF</strong>.
+    </p>
+    <form id="modal-form">
+      <div class="field">
+        <label for="heir-pw">Password Eredi (Sola lettura)</label>
+        <input id="heir-pw" type="password" required minlength="8" autocomplete="new-password" placeholder="Almeno 8 caratteri" />
+      </div>
+      <div class="field">
+        <label for="heir-pw2">Conferma Password Eredi</label>
+        <input id="heir-pw2" type="password" required minlength="8" autocomplete="new-password" placeholder="Ripeti la password" />
+      </div>
+      <div id="heir-pw-err" class="callout error" style="display:none;"></div>
+      <div class="modal-footer">
+        <button type="button" class="btn" data-close-modal>Annulla</button>
+        <button type="submit" class="btn btn-primary">Salva Password Eredi</button>
+      </div>
+    </form>
+  `, (root) => {
+    root.querySelector('#modal-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const pw = root.querySelector('#heir-pw').value;
+      const pw2 = root.querySelector('#heir-pw2').value;
+      const err = root.querySelector('#heir-pw-err');
+      if (pw.length < 8) {
+        err.textContent = 'La password deve avere almeno 8 caratteri.';
+        err.style.display = 'block';
+        return;
+      }
+      if (pw !== pw2) {
+        err.textContent = 'Le due password non coincidono.';
+        err.style.display = 'block';
+        return;
+      }
+      state.envelope.wrappedByHeirPassword = await wrapDEK(state.dek, pw);
+      state.envelope.updatedAt = new Date().toISOString();
+      await saveEnvelope(state.envelope);
+      state.hasUnpublishedChanges = true;
+      closeModal();
+      render();
+      showToast('Password Eredi salvata! Premi "Salva su GitHub" per renderla attiva online.', 'success');
+    });
+  });
+}
+
 function openChangePasswordModal() {
   openModal(`
     <div class="modal-header">
@@ -1704,7 +1975,9 @@ function openChangePasswordModal() {
         return;
       }
       state.envelope.wrappedByPassword = await wrapDEK(state.dek, pw);
+      state.envelope.updatedAt = new Date().toISOString();
       await saveEnvelope(state.envelope);
+      state.hasUnpublishedChanges = true;
       state.unlockedViaRecovery = false;
       closeModal();
       render();
@@ -1729,7 +2002,9 @@ function openRegenerateRecoveryModal() {
     root.querySelector('#btn-do-regen').addEventListener('click', async () => {
       const newKey = generateRecoveryKey();
       state.envelope.wrappedByRecovery = await wrapDEK(state.dek, normalizeRecoveryKey(newKey));
+      state.envelope.updatedAt = new Date().toISOString();
       await saveEnvelope(state.envelope);
+      state.hasUnpublishedChanges = true;
       root.querySelector('#regen-result').innerHTML = `
         <div class="recovery-box">${escapeHtml(newKey)}</div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;">

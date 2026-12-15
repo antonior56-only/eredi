@@ -1,4 +1,4 @@
-const CACHE_NAME = 'eredi-pwa-v1';
+const CACHE_NAME = 'eredi-pwa-v2';
 const ASSETS = [
   './',
   './index.html',
@@ -8,6 +8,7 @@ const ASSETS = [
   './js/storage.js',
   './js/schema.js',
   './js/print.js',
+  './js/github.js',
   './js/app.js',
   './icons/icon.svg',
   './icons/icon-192.png',
@@ -34,6 +35,12 @@ self.addEventListener('fetch', (event) => {
   if (event.request.method !== 'GET') return;
   const url = new URL(event.request.url);
   if (url.origin !== self.location.origin) return;
+
+  // Non mettere mai in cache-first l'archivio cifrato remoto: scarica sempre l'ultima versione
+  if (url.pathname.endsWith('/data/vault.eredi.json')) {
+    event.respondWith(fetch(event.request));
+    return;
+  }
 
   event.respondWith(
     caches.match(event.request).then((cached) => {

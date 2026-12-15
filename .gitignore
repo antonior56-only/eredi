@@ -1,0 +1,7 @@
+# Non caricare backup locali o PDF esportati su GitHub
+*.eredi.json
+# Consenti il file cifrato di sincronizzazione ufficiale
+!data/vault.eredi.json
+*.pdf
+.DS_Store
+Thumbs.db
