@@ -59,6 +59,7 @@ const state = {
   remoteSynced: false,
   hasUnpublishedChanges: false,
   publishing: false,
+  syncStatus: 'local', // 'local' | 'pending' | 'syncing' | 'synced' | 'error'
   searchQuery: '',
   categoryFilter: 'all',
   primi7Tab: 'checklist', // 'checklist' | 'contacts'
@@ -69,6 +70,8 @@ const state = {
 };
 
 let autoLockTimer = null;
+let autoSyncTimer = null;
+let publishQueued = false;
 
 // --- Service Worker ---
 if ('serviceWorker' in navigator) {
@@ -103,10 +106,13 @@ function resetAutoLock() {
 
 function lockVault(reason = 'Archivio bloccato.') {
   if (autoLockTimer) clearTimeout(autoLockTimer);
+  if (autoSyncTimer) clearTimeout(autoSyncTimer);
+  publishQueued = false;
   state.dek = null;
   state.vault = null;
   state.heirMode = false;
   state.heirLocked = false;
+  state.syncStatus = 'local';
   state.revealedDigitalIds.clear();
   state.unlockedViaRecovery = false;
   state.unlockMode = 'password';
@@ -116,10 +122,11 @@ function lockVault(reason = 'Archivio bloccato.') {
   if (reason) showToast(reason);
 }
 
-// --- Persistenza cifrata ---
+// --- Persistenza cifrata + Auto-Sync GitHub ---
 async function persistVault() {
   if (!state.dek || !state.vault || !state.envelope || state.heirLocked) return;
   state.saving = true;
+  updateSaveIndicator();
   state.vault.updatedAt = new Date().toISOString();
   const vaultPayload = await encryptVault(state.vault, state.dek);
   state.envelope = {
@@ -131,35 +138,95 @@ async function persistVault() {
   state.saving = false;
   state.lastSavedAt = state.vault.updatedAt;
   state.hasUnpublishedChanges = true;
+  scheduleAutoSync();
   updateSaveIndicator();
+}
+
+function getSaveIndicatorInfo() {
+  if (state.heirLocked) return { text: 'Accesso Eredi · Sola lettura', cls: 'amber' };
+  if (state.saving) return { text: 'Cifratura in corso…', cls: '' };
+  if (state.syncStatus === 'pending' || state.syncStatus === 'syncing') {
+    return { text: 'Salvataggio su GitHub…', cls: 'amber' };
+  }
+  if (state.syncStatus === 'synced') return { text: 'Sincronizzato su GitHub ✓', cls: 'success' };
+  if (state.syncStatus === 'error') return { text: 'Salvato in locale (sync non riuscito)', cls: 'amber' };
+  return { text: 'Salvato cifrato in locale', cls: 'success' };
 }
 
 function updateSaveIndicator() {
   const el = document.getElementById('save-indicator');
-  if (!el) return;
-  if (state.saving) {
-    el.textContent = 'Cifratura in corso…';
-  } else if (state.heirLocked) {
-    el.textContent = 'Accesso Eredi · Sola lettura';
-  } else {
-    el.textContent = 'Salvato cifrato in locale';
+  if (el) {
+    const info = getSaveIndicatorInfo();
+    el.className = `pill-badge ${info.cls}`.trim();
+    el.textContent = info.text;
   }
+  const topBtn = document.getElementById('btn-publish-top');
+  const sideBtn = document.getElementById('btn-publish-side');
+  [topBtn, sideBtn].forEach((btn) => {
+    if (!btn) return;
+    btn.disabled = state.publishing;
+    if (state.publishing) {
+      btn.textContent = 'Salvataggio…';
+    } else if (state.syncStatus === 'error') {
+      btn.textContent = 'Riprova sync GitHub';
+      btn.classList.add('btn-accent');
+    } else if (state.hasUnpublishedChanges) {
+      btn.textContent = '● Salva su GitHub';
+    } else {
+      btn.textContent = 'Sincronizzato ✓';
+      btn.classList.remove('btn-accent');
+    }
+  });
 }
 
-async function handlePublishToGitHub(configOverride = null) {
-  if (!state.envelope || state.heirLocked || state.publishing) return;
+function scheduleAutoSync() {
+  const cfg = loadGitHubConfig();
+  if (state.heirLocked || !cfg.repo || !cfg.token) {
+    state.syncStatus = 'local';
+    return;
+  }
+  state.syncStatus = 'pending';
+  updateSaveIndicator();
+  if (autoSyncTimer) clearTimeout(autoSyncTimer);
+  autoSyncTimer = setTimeout(() => {
+    autoSyncTimer = null;
+    handlePublishToGitHub(null, true);
+  }, 1500);
+}
+
+async function handlePublishToGitHub(configOverride = null, isAuto = false) {
+  if (!state.envelope || state.heirLocked) return;
+  if (state.publishing) {
+    publishQueued = true;
+    return;
+  }
+  if (autoSyncTimer) {
+    clearTimeout(autoSyncTimer);
+    autoSyncTimer = null;
+  }
+
   state.publishing = true;
-  render();
+  state.syncStatus = 'syncing';
+  updateSaveIndicator();
+
   try {
     await publishEnvelopeToGitHub(state.envelope, configOverride);
     state.hasUnpublishedChanges = false;
     state.remoteSynced = true;
-    showToast('Archivio cifrato pubblicato su GitHub! Aggiornamento visibile online entro ~30 secondi.', 'success');
+    state.syncStatus = 'synced';
+    if (!isAuto) {
+      showToast('Archivio cifrato pubblicato su GitHub!', 'success');
+    }
   } catch (err) {
-    showToast(err?.message || 'Errore durante la pubblicazione su GitHub.', 'error');
+    state.syncStatus = 'error';
+    showToast(err?.message || 'Errore durante la sincronizzazione su GitHub (dati comunque salvati in locale).', 'error');
   } finally {
     state.publishing = false;
-    render();
+    updateSaveIndicator();
+    if (publishQueued) {
+      publishQueued = false;
+      handlePublishToGitHub(null, true);
+    }
   }
 }
 
@@ -638,6 +705,7 @@ function renderMain() {
   const ownerName = state.vault.profile?.fullName || 'Archivio personale';
   const ghCfg = loadGitHubConfig();
   const ghReady = Boolean(!state.heirLocked && ghCfg.repo && ghCfg.token);
+  const saveInfo = getSaveIndicatorInfo();
 
   const navHtml = navItems.map((item) => `
     <button type="button" class="nav-item ${state.activeSection === item.id ? 'active' : ''}" data-nav="${item.id}">
@@ -662,8 +730,8 @@ function renderMain() {
         <nav class="nav-list">${navHtml}</nav>
         <div class="sidebar-footer">
           ${ghReady ? `
-            <button type="button" class="btn ${state.hasUnpublishedChanges ? 'btn-accent' : 'btn-primary'} btn-sm btn-full" id="btn-publish-side" ${state.publishing ? 'disabled' : ''}>
-              ${state.publishing ? 'Salvataggio su GitHub…' : (state.hasUnpublishedChanges ? '● Salva su GitHub' : 'Salva su GitHub')}
+            <button type="button" class="btn ${state.syncStatus === 'error' || state.hasUnpublishedChanges ? 'btn-accent' : ''} btn-sm btn-full" id="btn-publish-side" ${state.publishing ? 'disabled' : ''}>
+              ${state.publishing ? 'Salvataggio…' : (state.syncStatus === 'error' ? 'Riprova sync GitHub' : (state.hasUnpublishedChanges ? '● Salva su GitHub' : 'Sincronizzato ✓'))}
             </button>
           ` : ''}
           <button type="button" class="btn btn-primary btn-sm btn-full" id="btn-print-side">Stampa Fascicolo PDF</button>
@@ -674,14 +742,14 @@ function renderMain() {
       <div class="main-col">
         <header class="topbar">
           <div class="topbar-left">
-            <span class="pill-badge ${state.heirLocked ? 'amber' : 'success'}" id="save-indicator">
-              ${state.heirLocked ? 'Accesso Eredi · Sola lettura' : 'Salvato cifrato in locale'}
+            <span class="pill-badge ${saveInfo.cls}" id="save-indicator">
+              ${escapeHtml(saveInfo.text)}
             </span>
           </div>
           <div class="topbar-actions">
             ${ghReady ? `
-              <button type="button" class="btn btn-sm ${state.hasUnpublishedChanges ? 'btn-accent' : 'btn-primary'}" id="btn-publish-top" ${state.publishing ? 'disabled' : ''}>
-                ${state.publishing ? 'Salvataggio…' : (state.hasUnpublishedChanges ? '● Salva su GitHub' : 'Salva su GitHub')}
+              <button type="button" class="btn btn-sm ${state.syncStatus === 'error' || state.hasUnpublishedChanges ? 'btn-accent' : ''}" id="btn-publish-top" ${state.publishing ? 'disabled' : ''}>
+                ${state.publishing ? 'Salvataggio…' : (state.syncStatus === 'error' ? 'Riprova sync GitHub' : (state.hasUnpublishedChanges ? '● Salva su GitHub' : 'Sincronizzato ✓'))}
               </button>
             ` : ''}
             ${!state.heirLocked ? `
@@ -1819,8 +1887,9 @@ function renderSettings(el) {
     state.envelope.updatedAt = new Date().toISOString();
     await saveEnvelope(state.envelope);
     state.hasUnpublishedChanges = true;
+    scheduleAutoSync();
     render();
-    showToast('Password Eredi disattivata. Ricorda di pubblicare su GitHub se usi la sincronizzazione.');
+    showToast('Password Eredi disattivata.');
   });
 
   document.getElementById('gh-form').addEventListener('submit', (e) => {
@@ -1935,9 +2004,10 @@ function openHeirPasswordModal() {
       state.envelope.updatedAt = new Date().toISOString();
       await saveEnvelope(state.envelope);
       state.hasUnpublishedChanges = true;
+      scheduleAutoSync();
       closeModal();
       render();
-      showToast('Password Eredi salvata! Premi "Salva su GitHub" per renderla attiva online.', 'success');
+      showToast('Password Eredi salvata!', 'success');
     });
   });
 }
@@ -1978,6 +2048,7 @@ function openChangePasswordModal() {
       state.envelope.updatedAt = new Date().toISOString();
       await saveEnvelope(state.envelope);
       state.hasUnpublishedChanges = true;
+      scheduleAutoSync();
       state.unlockedViaRecovery = false;
       closeModal();
       render();
@@ -2005,6 +2076,7 @@ function openRegenerateRecoveryModal() {
       state.envelope.updatedAt = new Date().toISOString();
       await saveEnvelope(state.envelope);
       state.hasUnpublishedChanges = true;
+      scheduleAutoSync();
       root.querySelector('#regen-result').innerHTML = `
         <div class="recovery-box">${escapeHtml(newKey)}</div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;">
