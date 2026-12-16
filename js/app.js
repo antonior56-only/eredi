@@ -1160,6 +1160,68 @@ function openContactModal(existing = null) {
 }
 
 // --- 3. Patrimonio & Documenti ---
+const MAX_ATTACHMENT_BYTES = 3 * 1024 * 1024; // 3 MB per singolo file
+const MAX_TOTAL_ATTACHMENTS_BYTES = 15 * 1024 * 1024; // 15 MB totali nell'archivio
+
+function formatBytes(bytes) {
+  const b = Number(bytes || 0);
+  if (b < 1024) return `${b} B`;
+  if (b < 1024 * 1024) return `${Math.round(b / 1024)} KB`;
+  return `${(b / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function getTotalAttachmentsBytes(excludeAssetId = null) {
+  return (state.vault?.assets || []).reduce((sum, a) => {
+    if (excludeAssetId && a.id === excludeAssetId) return sum;
+    return sum + (a.attachments || []).reduce((s, att) => s + Number(att.size || 0), 0);
+  }, 0);
+}
+
+function fileToBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = String(reader.result || '');
+      const idx = result.indexOf(',');
+      resolve(idx >= 0 ? result.slice(idx + 1) : result);
+    };
+    reader.onerror = () => reject(reader.error || new Error('Errore lettura file'));
+    reader.readAsDataURL(file);
+  });
+}
+
+function openAttachment(att, forceDownload = false) {
+  try {
+    const binary = atob(att.dataBase64 || '');
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    const blob = new Blob([bytes], { type: att.type || 'application/pdf' });
+    const url = URL.createObjectURL(blob);
+
+    if (forceDownload) {
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = att.name || 'documento.pdf';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+    } else {
+      const win = window.open(url, '_blank', 'noopener');
+      if (!win) {
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = att.name || 'documento.pdf';
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+      }
+    }
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+  } catch {
+    showToast('Impossibile aprire il documento allegato.', 'error');
+  }
+}
+
 function getAssetCategories() {
   if (!Array.isArray(state.vault.assetCategories) || state.vault.assetCategories.length === 0) {
     state.vault.assetCategories = [...ASSET_CATEGORIES];
@@ -1174,9 +1236,11 @@ function renderAssets(el) {
   }
   const q = state.searchQuery.toLowerCase();
   const cat = state.categoryFilter;
+  const totalAttBytes = getTotalAttachmentsBytes();
   const filtered = (state.vault.assets || []).filter((a) => {
     const matchCat = cat === 'all' || a.category === cat;
-    const hay = `${a.title} ${a.institution} ${a.reference} ${a.location} ${a.notes}`.toLowerCase();
+    const attNames = (a.attachments || []).map((x) => x.name).join(' ');
+    const hay = `${a.title} ${a.institution} ${a.reference} ${a.location} ${a.notes} ${attNames}`.toLowerCase();
     return matchCat && (!q || hay.includes(q));
   });
 
@@ -1184,7 +1248,7 @@ function renderAssets(el) {
     <div class="section-header">
       <div>
         <h1>Patrimonio & Documenti</h1>
-        <p class="section-desc">Conti, investimenti, immobili, polizze, veicoli e documenti importanti — indicando sempre <strong>dove si trova l'originale</strong>.</p>
+        <p class="section-desc">Conti, investimenti, immobili, polizze, veicoli e documenti importanti — indicando sempre <strong>dove si trova l'originale</strong> o allegando direttamente il PDF cifrato.</p>
       </div>
       ${!state.heirMode ? `
         <div style="display:flex;gap:8px;flex-wrap:wrap;">
@@ -1195,17 +1259,18 @@ function renderAssets(el) {
     </div>
 
     <div class="toolbar">
-      <input type="search" id="search-input" placeholder="Cerca banca, polizza, immobile, luogo…" value="${escapeHtml(state.searchQuery)}" />
+      <input type="search" id="search-input" placeholder="Cerca banca, polizza, immobile, PDF…" value="${escapeHtml(state.searchQuery)}" />
       <select id="cat-filter">
         <option value="all">Tutte le categorie</option>
         ${categories.map((c) => `<option value="${escapeHtml(c)}" ${cat === c ? 'selected' : ''}>${escapeHtml(c)}</option>`).join('')}
       </select>
+      ${totalAttBytes > 0 ? `<span class="pill-badge" title="Spazio usato dagli allegati cifrati">Allegati: ${formatBytes(totalAttBytes)} / 15 MB</span>` : ''}
     </div>
 
     ${filtered.length === 0 ? `
       <div class="empty-state">
         <h3>${(state.vault.assets || []).length === 0 ? 'Nessun bene o documento registrato' : 'Nessun risultato trovato'}</h3>
-        <p>Inserisci conti correnti, polizze assicurative, atti di proprietà o cassette di sicurezza indicando dove si trovano gli originali.</p>
+        <p>Inserisci conti correnti, polizze assicurative, atti di proprietà o cassette di sicurezza indicando dove si trovano gli originali o allegando il PDF.</p>
         ${!state.heirMode && (state.vault.assets || []).length === 0 ? `<button type="button" class="btn btn-primary" id="btn-empty-asset">+ Aggiungi il primo elemento</button>` : ''}
       </div>
     ` : `
@@ -1230,6 +1295,25 @@ function renderAssets(el) {
               <div><span class="meta-label">Dove si trova l'originale</span><strong>${escapeHtml(a.location || 'Non indicato')}</strong></div>
               ${a.notes ? `<div><span class="meta-label">Note</span>${escapeHtml(a.notes)}</div>` : ''}
             </div>
+            ${(a.attachments || []).length > 0 ? `
+              <div style="margin-top:12px;padding-top:10px;border-top:1px solid var(--border);">
+                <span class="meta-label" style="margin-bottom:6px;">Documenti allegati (cifrati)</span>
+                <div style="display:flex;flex-direction:column;gap:6px;">
+                  ${a.attachments.map((att) => `
+                    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 10px;background:var(--surface-alt);border-radius:8px;flex-wrap:wrap;">
+                      <div style="font-size:13.5px;min-width:0;word-break:break-word;">
+                        <strong>📄 ${escapeHtml(att.name)}</strong>
+                        <span style="font-size:12px;color:var(--ink-muted);margin-left:6px;">(${formatBytes(att.size)})</span>
+                      </div>
+                      <div style="display:flex;gap:6px;flex-shrink:0;">
+                        <button type="button" class="btn btn-sm" data-open-att="${a.id}::${att.id}">Apri</button>
+                        <button type="button" class="btn btn-sm btn-ghost" data-dl-att="${a.id}::${att.id}">Scarica</button>
+                      </div>
+                    </div>
+                  `).join('')}
+                </div>
+              </div>
+            ` : ''}
           </div>
         `).join('')}
       </div>
@@ -1249,6 +1333,24 @@ function renderAssets(el) {
   document.getElementById('cat-filter').addEventListener('change', (e) => {
     state.categoryFilter = e.target.value;
     renderAssets(el);
+  });
+
+  el.querySelectorAll('[data-open-att]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const [assetId, attId] = btn.dataset.openAtt.split('::');
+      const asset = (state.vault.assets || []).find((x) => x.id === assetId);
+      const att = (asset?.attachments || []).find((x) => x.id === attId);
+      if (att) openAttachment(att, false);
+    });
+  });
+
+  el.querySelectorAll('[data-dl-att]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const [assetId, attId] = btn.dataset.dlAtt.split('::');
+      const asset = (state.vault.assets || []).find((x) => x.id === assetId);
+      const att = (asset?.attachments || []).find((x) => x.id === attId);
+      if (att) openAttachment(att, true);
+    });
   });
 
   el.querySelectorAll('[data-edit-asset]').forEach((btn) => {
@@ -1378,6 +1480,9 @@ function openAssetModal(existing = null) {
   if (existing?.category && !categories.includes(existing.category)) {
     categories.push(existing.category);
   }
+  const draftAttachments = (existing?.attachments || []).map((x) => ({ ...x }));
+  const otherAssetsBytes = getTotalAttachmentsBytes(existing?.id || null);
+
   openModal(`
     <div class="modal-header">
       <h2>${existing ? 'Modifica bene / documento' : 'Nuovo bene o documento'}</h2>
@@ -1412,12 +1517,77 @@ function openAssetModal(existing = null) {
         <label for="f-notes">Note utili (scadenze, beneficiari, addebiti collegati)</label>
         <textarea id="f-notes" placeholder="Es. Su questo conto sono domiciliate le bollette luce e gas">${escapeHtml(existing?.notes || '')}</textarea>
       </div>
+      <div class="field">
+        <label>Allegati PDF o Immagini (cifrati AES-256)</label>
+        <div id="att-list" style="display:flex;flex-direction:column;gap:6px;margin-bottom:8px;"></div>
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+          <button type="button" class="btn btn-sm" id="btn-pick-att">+ Allega PDF / Immagine</button>
+          <input type="file" id="f-att-input" multiple accept=".pdf,application/pdf,image/jpeg,image/png,image/webp" style="display:none;" />
+          <span class="field-hint" style="margin:0;">Max 3 MB per file · Totale archivio max 15 MB</span>
+        </div>
+      </div>
       <div class="modal-footer">
         <button type="button" class="btn" data-close-modal>Annulla</button>
         <button type="submit" class="btn btn-primary">Salva</button>
       </div>
     </form>
   `, (root) => {
+    const attListEl = root.querySelector('#att-list');
+    const fileInput = root.querySelector('#f-att-input');
+
+    function renderDraftAttachments() {
+      if (draftAttachments.length === 0) {
+        attListEl.innerHTML = `<div style="font-size:12.5px;color:var(--ink-muted);">Nessun documento allegato.</div>`;
+        return;
+      }
+      attListEl.innerHTML = draftAttachments.map((att, idx) => `
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 10px;background:var(--surface-alt);border-radius:8px;">
+          <span style="font-size:13px;word-break:break-word;">📄 <strong>${escapeHtml(att.name)}</strong> <span style="color:var(--ink-muted);">(${formatBytes(att.size)})</span></span>
+          <button type="button" class="btn btn-ghost btn-sm" data-rm-att="${idx}" title="Rimuovi">✕</button>
+        </div>
+      `).join('');
+      attListEl.querySelectorAll('[data-rm-att]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          draftAttachments.splice(Number(btn.dataset.rmAtt), 1);
+          renderDraftAttachments();
+        });
+      });
+    }
+
+    renderDraftAttachments();
+
+    root.querySelector('#btn-pick-att').addEventListener('click', () => fileInput.click());
+
+    fileInput.addEventListener('change', async () => {
+      const files = Array.from(fileInput.files || []);
+      for (const file of files) {
+        if (file.size > MAX_ATTACHMENT_BYTES) {
+          showToast(`"${file.name}" supera il limite di 3 MB per singolo file.`, 'error');
+          continue;
+        }
+        const currentDraftBytes = draftAttachments.reduce((s, a) => s + Number(a.size || 0), 0);
+        if (otherAssetsBytes + currentDraftBytes + file.size > MAX_TOTAL_ATTACHMENTS_BYTES) {
+          showToast(`Spazio allegati esaurito (max 15 MB totali per mantenere veloce GitHub).`, 'error');
+          continue;
+        }
+        try {
+          const dataBase64 = await fileToBase64(file);
+          draftAttachments.push({
+            id: createId(),
+            name: file.name,
+            type: file.type || (file.name.toLowerCase().endsWith('.pdf') ? 'application/pdf' : 'application/octet-stream'),
+            size: file.size,
+            dataBase64,
+            addedAt: new Date().toISOString()
+          });
+        } catch {
+          showToast(`Impossibile leggere "${file.name}".`, 'error');
+        }
+      }
+      fileInput.value = '';
+      renderDraftAttachments();
+    });
+
     root.querySelector('#modal-form').addEventListener('submit', async (e) => {
       e.preventDefault();
       const entry = {
@@ -1427,7 +1597,8 @@ function openAssetModal(existing = null) {
         institution: root.querySelector('#f-inst').value.trim(),
         reference: root.querySelector('#f-ref').value.trim(),
         location: root.querySelector('#f-loc').value.trim(),
-        notes: root.querySelector('#f-notes').value.trim()
+        notes: root.querySelector('#f-notes').value.trim(),
+        attachments: draftAttachments
       };
       if (existing) {
         const idx = state.vault.assets.findIndex((x) => x.id === existing.id);

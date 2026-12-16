@@ -1,4 +1,4 @@
-const CACHE_NAME = 'eredi-pwa-v4';
+const CACHE_NAME = 'eredi-pwa-v5';
 const ASSETS = [
   './',
   './index.html',

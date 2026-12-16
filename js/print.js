@@ -87,7 +87,7 @@ export function buildDossierHtml(vault, options = {}) {
           <td><strong>${escapeHtml(a.category)}</strong></td>
           <td>${escapeHtml(a.title)}${a.institution ? `<div class="print-sub">${escapeHtml(a.institution)}</div>` : ''}</td>
           <td>${escapeHtml(a.reference || '')}${a.notes ? `<div class="print-sub">${nl2br(a.notes)}</div>` : ''}</td>
-          <td>${nl2br(a.location || '—')}</td>
+          <td>${nl2br(a.location || '—')}${(a.attachments || []).length > 0 ? `<div class="print-sub"><strong>Allegati nell'app:</strong> ${escapeHtml(a.attachments.map((x) => x.name).join(', '))}</div>` : ''}</td>
         </tr>`;
       }
       html += `</tbody></table>`;
